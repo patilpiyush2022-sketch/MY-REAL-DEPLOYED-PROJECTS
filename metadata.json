@@ -1,0 +1,6 @@
+{
+  "name": "Meridian Research",
+  "description": "Autonomous multi-agent research and cited report generator powered by real-time web grounding and structured synthesis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
