@@ -412,9 +412,25 @@ function crc32(buf: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
+function isExcludedZipFile(fileName: string): boolean {
+  if (fileName === '.env.example') return false;
+  if (fileName.startsWith('.env')) return true;
+  if (
+    fileName === 'firebase-applet-config.json' ||
+    fileName === '.DS_Store' ||
+    fileName.endsWith('.zip') ||
+    fileName.endsWith('.pem') ||
+    fileName.endsWith('.key') ||
+    fileName.endsWith('.p12') ||
+    fileName.endsWith('.pfx')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function collectProjectFiles(rootDir: string): Array<{ relPath: string; content: Buffer }> {
   const excludedTopDirs = new Set(['node_modules', 'dist', '.git', '.aistudio']);
-  const excludedFiles = new Set(['.env', '.env.local', 'firebase-applet-config.json']);
   const results: Array<{ relPath: string; content: Buffer }> = [];
 
   const walk = (dir: string) => {
@@ -427,7 +443,7 @@ function collectProjectFiles(rootDir: string): Array<{ relPath: string; content:
           walk(fullPath);
         }
       } else if (entry.isFile()) {
-        if (!excludedFiles.has(entry.name) && !entry.name.endsWith('.zip')) {
+        if (!isExcludedZipFile(entry.name)) {
           results.push({ relPath, content: fs.readFileSync(fullPath) });
         }
       }
@@ -502,8 +518,38 @@ function buildZipArchive(files: Array<{ relPath: string; content: Buffer }>): Bu
   return Buffer.concat([...localParts, centralDir, eocd]);
 }
 
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const extractRateBuckets = new Map<string, number[]>();
+
+function checkExtractRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+  const existing = (extractRateBuckets.get(ip) ?? []).filter((ts) => ts > windowStart);
+
+  if (extractRateBuckets.size > 500) {
+    for (const [key, timestamps] of extractRateBuckets.entries()) {
+      if (timestamps.every((ts) => ts <= windowStart)) {
+        extractRateBuckets.delete(key);
+      }
+    }
+  }
+
+  if (existing.length >= RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = existing[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000));
+    extractRateBuckets.set(ip, existing);
+    return { allowed: false, retryAfterSec };
+  }
+
+  existing.push(now);
+  extractRateBuckets.set(ip, existing);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -528,6 +574,16 @@ async function startServer() {
 
   app.post('/api/extract', async (req: Request, res: Response) => {
     const startedAt = Date.now();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const rate = checkExtractRateLimit(clientIp);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Rate limit exceeded. Please wait ${rate.retryAfterSec}s before sending another extraction request.`,
+      });
+      return;
+    }
+
     try {
       const mimeTypeRaw =
         typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
@@ -684,7 +740,19 @@ async function startServer() {
     }
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  const isLifecycleStart = process.env.npm_lifecycle_event === 'start';
+  const isRunningViaTsx =
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
+    process.argv.some((arg) => arg.includes('tsx')) ||
+    (process.env.npm_lifecycle_script ?? '').includes('tsx');
+  const distPath = path.resolve(__dirname, 'dist');
+  const hasBuiltDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const useProductionStatic =
+    process.env.NODE_ENV === 'production' ||
+    (isLifecycleStart && hasBuiltDist) ||
+    (!isRunningViaTsx && hasBuiltDist && process.env.npm_lifecycle_event !== 'dev');
+
+  if (!useProductionStatic) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -692,7 +760,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));

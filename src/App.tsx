@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { BatchQueueView } from './components/BatchQueueView';
 import { DocumentIntake } from './components/DocumentIntake';
 import { HistoryView } from './components/HistoryView';
+import { ScrollProgressAndTop } from './components/MotionPrimitives';
 import { SchemaBuilderView } from './components/SchemaBuilderView';
 import { Sidebar } from './components/Sidebar';
 import { type AppSection, TopBar } from './components/TopBar';
@@ -27,6 +29,8 @@ import {
   saveDocuments,
   saveSchemas,
 } from './utils/storage';
+
+const THEME_STORAGE_KEY = 'ledgerlens_theme_v1';
 
 const SUPPORTED_MIME_TYPES = new Set([
   'image/png',
@@ -73,7 +77,20 @@ function splitDataUrl(dataUrl: string): { mimeType: string; base64Data: string }
   };
 }
 
+function loadInitialTheme(): 'dark' | 'light' {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'light'
+      ? 'light'
+      : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
 export default function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
+    loadInitialTheme()
+  );
   const [documents, setDocuments] = useState<ExtractedDocument[]>(() =>
     loadDocuments()
   );
@@ -91,9 +108,24 @@ export default function App() {
 
   const batchStopRef = useRef(false);
   const globalUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
-    saveDocuments(documents);
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const result = saveDocuments(documents);
+    if (!result.ok) {
+      setIntakeError(
+        'Browser localStorage quota is full. Delete older documents in History or export your ledger to avoid losing new extractions.'
+      );
+    }
   }, [documents]);
 
   useEffect(() => {
@@ -133,7 +165,8 @@ export default function App() {
           mimeType: params.mimeType,
           base64Data: params.base64Data,
           preset: params.preset,
-          customSchema: params.preset === 'custom' ? params.customSchema : undefined,
+          customSchema:
+            params.preset === 'custom' ? params.customSchema : undefined,
         }),
       });
 
@@ -147,7 +180,8 @@ export default function App() {
       }
 
       const header: ExtractedHeader = data.header ?? EMPTY_HEADER;
-      const financials: ExtractedFinancials = data.financials ?? EMPTY_FINANCIALS;
+      const financials: ExtractedFinancials =
+        data.financials ?? EMPTY_FINANCIALS;
       const lineItems: LineItem[] = Array.isArray(data.lineItems)
         ? data.lineItems
         : [];
@@ -168,7 +202,8 @@ export default function App() {
         customSchemaName:
           params.preset === 'custom' ? params.customSchema?.name : undefined,
         createdAt: new Date().toISOString(),
-        processingMs: typeof data.processingMs === 'number' ? data.processingMs : 0,
+        processingMs:
+          typeof data.processingMs === 'number' ? data.processingMs : 0,
         modelUsed: typeof data.modelUsed === 'string' ? data.modelUsed : '',
         status,
         header,
@@ -319,7 +354,9 @@ export default function App() {
 
       const file = validFiles[0];
       if (file.size > 15 * 1024 * 1024) {
-        setIntakeError('File exceeds the 15 MB limit. Please upload a smaller file.');
+        setIntakeError(
+          'File exceeds the 15 MB limit. Please upload a smaller file.'
+        );
         return;
       }
 
@@ -425,7 +462,9 @@ export default function App() {
     for (let i = 0; i < queuedItems.length; i++) {
       if (batchStopRef.current) break;
       const item = queuedItems[i];
-      const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const docId = `doc-${Date.now()}-${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
 
       setBatchQueue((prev) =>
         prev.map((q) =>
@@ -468,7 +507,13 @@ export default function App() {
     }
 
     setIsProcessingBatch(false);
-  }, [activeSchema, batchQueue, isProcessingBatch, runExtractionRequest, selectedPreset]);
+  }, [
+    activeSchema,
+    batchQueue,
+    isProcessingBatch,
+    runExtractionRequest,
+    selectedPreset,
+  ]);
 
   const handleStopBatch = () => {
     batchStopRef.current = true;
@@ -479,125 +524,155 @@ export default function App() {
     (q) => q.status === 'queued' || q.status === 'extracting'
   ).length;
 
+  const currentViewKey =
+    activeSection === 'extractor'
+      ? activeDocument
+        ? `inspector-${activeDocument.id}`
+        : 'intake'
+      : activeSection;
+
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
-      <input
-        ref={globalUploadInputRef}
-        type="file"
-        multiple
-        accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
-        className="hidden"
-        onChange={(e) => {
-          const files = Array.from(e.target.files || []);
-          if (files.length > 0) {
-            void handleFilesSelected(files);
-          }
-          e.target.value = '';
-        }}
-      />
-
-      <TopBar
-        activeSection={activeSection}
-        onSelectSection={setActiveSection}
-        onTriggerUpload={() => globalUploadInputRef.current?.click()}
-        onToggleSidebar={() => setIsSidebarOpenMobile((o) => !o)}
-        batchActiveCount={batchActiveCount}
-      />
-
-      <div className="flex-1 flex min-h-0">
-        <Sidebar
-          documents={documents}
-          activeDocumentId={activeDocumentId}
-          onSelectDocument={(id) => {
-            setActiveDocumentId(id);
-            setActiveSection('extractor');
+    <MotionConfig reducedMotion="user">
+      <div className="h-screen flex flex-col bg-slate-50 dark:bg-[#070B14] text-slate-900 dark:text-slate-100 transition-colors duration-200 overflow-hidden">
+        <input
+          ref={globalUploadInputRef}
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+          className="hidden"
+          onChange={(e) => {
+            const files = Array.from(e.target.files || []);
+            if (files.length > 0) {
+              void handleFilesSelected(files);
+            }
+            e.target.value = '';
           }}
-          onDeleteDocument={handleDeleteDocument}
-          onNewIntake={() => {
-            setActiveDocumentId(null);
-            setActiveSection('extractor');
-          }}
-          isOpenMobile={isSidebarOpenMobile}
-          onCloseMobile={() => setIsSidebarOpenMobile(false)}
         />
 
-        <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeSection === 'batch' ? (
-            <BatchQueueView
-              queue={batchQueue}
-              documents={documents}
-              isProcessingBatch={isProcessingBatch}
-              selectedPreset={selectedPreset}
-              onSelectPreset={setSelectedPreset}
-              schemas={schemas}
-              selectedSchemaId={selectedSchemaId}
-              onSelectSchemaId={setSelectedSchemaId}
-              onAddFiles={(files) => void handleAddFilesToBatch(files)}
-              onRemoveItem={(id) =>
-                setBatchQueue((prev) => prev.filter((q) => q.id !== id))
-              }
-              onClearCompleted={() =>
-                setBatchQueue((prev) =>
-                  prev.filter(
-                    (q) => q.status === 'queued' || q.status === 'extracting'
-                  )
-                )
-              }
-              onStartBatch={() => void handleStartBatch()}
-              onStopBatch={handleStopBatch}
-              onInspectDocument={(docId) => {
-                setActiveDocumentId(docId);
-                setActiveSection('extractor');
-              }}
-            />
-          ) : activeSection === 'schemas' ? (
-            <SchemaBuilderView
-              schemas={schemas}
-              onSaveSchemas={setSchemas}
-              onUseSchemaInExtractor={(schemaId) => {
-                setSelectedSchemaId(schemaId);
-                setSelectedPreset('custom');
-                setActiveDocumentId(null);
-                setActiveSection('extractor');
-              }}
-            />
-          ) : activeSection === 'history' ? (
-            <HistoryView
-              documents={documents}
-              onInspectDocument={(id) => {
-                setActiveDocumentId(id);
-                setActiveSection('extractor');
-              }}
-              onDeleteDocument={handleDeleteDocument}
-              onGoToIntake={() => {
-                setActiveDocumentId(null);
-                setActiveSection('extractor');
-              }}
-            />
-          ) : activeDocument ? (
-            <VerificationInspector
-              document={activeDocument}
-              schemas={schemas}
-              onUpdateDocument={handleUpdateDocument}
-              onReExtract={(doc) => void handleReExtract(doc)}
-              onBackToIntake={() => setActiveDocumentId(null)}
-            />
-          ) : (
-            <DocumentIntake
-              selectedPreset={selectedPreset}
-              onSelectPreset={setSelectedPreset}
-              schemas={schemas}
-              selectedSchemaId={selectedSchemaId}
-              onSelectSchemaId={setSelectedSchemaId}
-              onFilesSelected={(files) => void handleFilesSelected(files)}
-              onSampleSelected={(sample) => void handleSampleSelected(sample)}
-              onOpenSchemaBuilder={() => setActiveSection('schemas')}
-              errorMessage={intakeError}
-              isExtracting={isExtractingSingle}
-            />
-          )}
-        </main>
+        <TopBar
+          activeSection={activeSection}
+          onSelectSection={setActiveSection}
+          onTriggerUpload={() => globalUploadInputRef.current?.click()}
+          onToggleSidebar={() => setIsSidebarOpenMobile((o) => !o)}
+          batchActiveCount={batchActiveCount}
+        />
+
+        <ScrollProgressAndTop containerRef={mainScrollRef} />
+
+        <div className="flex-1 flex min-h-0">
+          <Sidebar
+            documents={documents}
+            activeDocumentId={activeDocumentId}
+            onSelectDocument={(id) => {
+              setActiveDocumentId(id);
+              setActiveSection('extractor');
+            }}
+            onDeleteDocument={handleDeleteDocument}
+            onNewIntake={() => {
+              setActiveDocumentId(null);
+              setActiveSection('extractor');
+            }}
+            theme={theme}
+            onToggleTheme={setTheme}
+            isOpenMobile={isSidebarOpenMobile}
+            onCloseMobile={() => setIsSidebarOpenMobile(false)}
+          />
+
+          <main
+            ref={mainScrollRef}
+            className="flex-1 min-w-0 overflow-y-auto relative"
+          >
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={currentViewKey}
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="min-h-full"
+              >
+                {activeSection === 'batch' ? (
+                  <BatchQueueView
+                    queue={batchQueue}
+                    documents={documents}
+                    isProcessingBatch={isProcessingBatch}
+                    selectedPreset={selectedPreset}
+                    onSelectPreset={setSelectedPreset}
+                    schemas={schemas}
+                    selectedSchemaId={selectedSchemaId}
+                    onSelectSchemaId={setSelectedSchemaId}
+                    onAddFiles={(files) => void handleAddFilesToBatch(files)}
+                    onRemoveItem={(id) =>
+                      setBatchQueue((prev) => prev.filter((q) => q.id !== id))
+                    }
+                    onClearCompleted={() =>
+                      setBatchQueue((prev) =>
+                        prev.filter(
+                          (q) =>
+                            q.status === 'queued' || q.status === 'extracting'
+                        )
+                      )
+                    }
+                    onStartBatch={() => void handleStartBatch()}
+                    onStopBatch={handleStopBatch}
+                    onInspectDocument={(docId) => {
+                      setActiveDocumentId(docId);
+                      setActiveSection('extractor');
+                    }}
+                  />
+                ) : activeSection === 'schemas' ? (
+                  <SchemaBuilderView
+                    schemas={schemas}
+                    onSaveSchemas={setSchemas}
+                    onUseSchemaInExtractor={(schemaId) => {
+                      setSelectedSchemaId(schemaId);
+                      setSelectedPreset('custom');
+                      setActiveDocumentId(null);
+                      setActiveSection('extractor');
+                    }}
+                  />
+                ) : activeSection === 'history' ? (
+                  <HistoryView
+                    documents={documents}
+                    onInspectDocument={(id) => {
+                      setActiveDocumentId(id);
+                      setActiveSection('extractor');
+                    }}
+                    onDeleteDocument={handleDeleteDocument}
+                    onGoToIntake={() => {
+                      setActiveDocumentId(null);
+                      setActiveSection('extractor');
+                    }}
+                  />
+                ) : activeDocument ? (
+                  <VerificationInspector
+                    document={activeDocument}
+                    schemas={schemas}
+                    onUpdateDocument={handleUpdateDocument}
+                    onReExtract={(doc) => void handleReExtract(doc)}
+                    onBackToIntake={() => setActiveDocumentId(null)}
+                  />
+                ) : (
+                  <DocumentIntake
+                    selectedPreset={selectedPreset}
+                    onSelectPreset={setSelectedPreset}
+                    schemas={schemas}
+                    selectedSchemaId={selectedSchemaId}
+                    onSelectSchemaId={setSelectedSchemaId}
+                    onFilesSelected={(files) => void handleFilesSelected(files)}
+                    onSampleSelected={(sample) =>
+                      void handleSampleSelected(sample)
+                    }
+                    onOpenSchemaBuilder={() => setActiveSection('schemas')}
+                    errorMessage={intakeError}
+                    isExtracting={isExtractingSingle}
+                  />
+                )}
+              </motion.div>
+            </AnimatePresence>
+          </main>
+        </div>
       </div>
-    </div>
+    </MotionConfig>
   );
 }

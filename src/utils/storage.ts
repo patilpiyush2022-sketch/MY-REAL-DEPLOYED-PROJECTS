@@ -99,26 +99,44 @@ export function loadDocuments(): ExtractedDocument[] {
     const raw = window.localStorage.getItem(DOCS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as ExtractedDocument[]).map((doc) =>
+      doc.status === 'processing'
+        ? {
+            ...doc,
+            status: 'error',
+            errorMessage:
+              'Extraction was interrupted (page reloaded or connection lost). Please re-extract or upload again.',
+          }
+        : doc
+    );
   } catch {
     return [];
   }
 }
 
-export function saveDocuments(docs: ExtractedDocument[]): void {
+export function saveDocuments(docs: ExtractedDocument[]): {
+  ok: boolean;
+  trimmedPreviews: boolean;
+} {
   const trimmed = docs.slice(0, 25);
   try {
     window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(trimmed));
+    return { ok: true, trimmedPreviews: false };
   } catch {
-    // If localStorage quota is tight due to large previews, strip heavy previewDataUrl on older items
-    try {
-      const compact = trimmed.map((d, idx) =>
-        idx >= 6 ? { ...d, previewDataUrl: '' } : d
-      );
-      window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(compact));
-    } catch {
-      // Ignore storage quota errors
+    // Progressively strip heavy previewDataUrl from oldest documents first until it fits
+    for (let keepPreviews = Math.min(6, trimmed.length); keepPreviews >= 0; keepPreviews--) {
+      try {
+        const compact = trimmed.map((d, idx) =>
+          idx >= keepPreviews ? { ...d, previewDataUrl: '' } : d
+        );
+        window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(compact));
+        return { ok: true, trimmedPreviews: true };
+      } catch {
+        // Try keeping fewer previews
+      }
     }
+    return { ok: false, trimmedPreviews: true };
   }
 }
 
