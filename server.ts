@@ -6,35 +6,37 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import type { GenerateContentResponse } from '@google/genai';
+import type { GenerateContentResponse, Schema } from '@google/genai';
 import type {
-  AgentRole,
-  AgentStatus,
-  CriticAssessment,
-  ResearchDepth,
-  ResearchPlan,
-  SourceCitation,
-  TrackFinding,
-} from './src/types/research.ts';
+  CustomFieldValue,
+  CustomSchema,
+  DocumentPreset,
+  ExtractedFinancials,
+  ExtractedHeader,
+  LineItem,
+} from './src/types/extractor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-const PRIMARY_TIMEOUT_MS = 12000;
+const PRIMARY_TIMEOUT_MS = 14000;
+
+const ALLOWED_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+]);
 
 let primaryModelCooldownUntil = 0;
-let searchGroundingCooldownUntil = 0;
 
-function getPreferredStartModel(override?: string): string {
-  if (override) return override;
+function getPreferredStartModel(): string {
   if (Date.now() < primaryModelCooldownUntil) return FALLBACK_MODEL;
   return PRIMARY_MODEL;
-}
-
-function isSearchGroundingAvailable(): boolean {
-  return Date.now() >= searchGroundingCooldownUntil;
 }
 
 function getAiClient(): GoogleGenAI {
@@ -56,21 +58,24 @@ function getAiClient(): GoogleGenAI {
 
 function getErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  try {
-    const parsed = JSON.parse(raw);
-    const apiMsg = parsed?.error?.message;
-    const code = parsed?.error?.code;
-    if (typeof apiMsg === 'string') {
-      if (code === 429) {
-        return 'API quota exceeded (429). Upgrade or check your key in Settings > Secrets.';
+  const jsonStart = raw.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      const apiMsg = parsed?.error?.message;
+      const code = parsed?.error?.code;
+      if (typeof apiMsg === 'string') {
+        if (code === 429) {
+          return 'API quota exceeded (429). Upgrade or check your key in Settings > Secrets.';
+        }
+        if (code === 503) {
+          return 'The AI service is temporarily experiencing high demand (503). Please try again shortly.';
+        }
+        return apiMsg;
       }
-      if (code === 503) {
-        return 'The AI service is temporarily experiencing high demand (503). Please try again shortly.';
-      }
-      return apiMsg;
+    } catch {
+      // Fall through to raw message
     }
-  } catch {
-    // Raw message is plain text
   }
   return raw;
 }
@@ -132,68 +137,41 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-async function generateWithFallback(
+async function generateMultimodalWithFallback(
   ai: GoogleGenAI,
   params: {
-    contents: string;
-    systemInstruction?: string;
-    responseMimeType?: string;
-    responseSchema?: Record<string, unknown>;
-    tools?: Array<Record<string, unknown>>;
-    thinkingLevel?: ThinkingLevel;
-  },
-  options?: {
-    preferredModel?: string;
-    isAborted?: () => boolean;
-    onFallback?: (reason: string) => void;
+    mimeType: string;
+    base64Data: string;
+    prompt: string;
+    systemInstruction: string;
+    responseSchema: Schema;
   }
-): Promise<{ response: GenerateContentResponse; modelUsed: string; searchUnavailable: boolean }> {
-  if (options?.isAborted?.()) {
-    throw new Error('Request aborted');
-  }
+): Promise<{ response: GenerateContentResponse; modelUsed: string }> {
+  const startModel = getPreferredStartModel();
 
-  const startModel = getPreferredStartModel(options?.preferredModel);
-
-  const buildConfig = (
-    model: string,
-    includeTools: boolean
-  ): Record<string, unknown> => {
-    const cfg: Record<string, unknown> = {};
-    if (params.systemInstruction) cfg.systemInstruction = params.systemInstruction;
-    if (params.responseMimeType) cfg.responseMimeType = params.responseMimeType;
-    if (params.responseSchema) cfg.responseSchema = params.responseSchema;
-    if (includeTools && params.tools && params.tools.length > 0) {
-      cfg.tools = params.tools;
-    }
-    if (model === PRIMARY_MODEL && params.thinkingLevel) {
-      cfg.thinkingConfig = { thinkingLevel: params.thinkingLevel };
-    }
-    return cfg;
-  };
-
-  let searchUnavailable = !isSearchGroundingAvailable();
-  const hasSearchTool = Boolean(
-    params.tools?.some((t) => Object.prototype.hasOwnProperty.call(t, 'googleSearch'))
-  );
-
-  const callModel = async (model: string, includeTools: boolean) => {
-    const nonSearchTools = params.tools?.filter(
-      (t) => !Object.prototype.hasOwnProperty.call(t, 'googleSearch')
-    );
-    const config =
-      includeTools && !searchUnavailable
-        ? buildConfig(model, true)
-        : {
-            ...buildConfig(model, false),
-            ...(nonSearchTools && nonSearchTools.length > 0 ? { tools: nonSearchTools } : {}),
-          };
+  const callModel = async (model: string) => {
     return await withTimeout(
       ai.models.generateContent({
         model,
-        contents: params.contents,
-        config,
+        contents: [
+          {
+            inlineData: {
+              mimeType: params.mimeType,
+              data: params.base64Data,
+            },
+          },
+          { text: params.prompt },
+        ],
+        config: {
+          systemInstruction: params.systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: params.responseSchema,
+          ...(model === PRIMARY_MODEL
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+        },
       }),
-      model === PRIMARY_MODEL ? PRIMARY_TIMEOUT_MS : 25000,
+      model === PRIMARY_MODEL ? PRIMARY_TIMEOUT_MS : 35000,
       model
     );
   };
@@ -201,136 +179,40 @@ async function generateWithFallback(
   const candidateModels =
     startModel === PRIMARY_MODEL
       ? [PRIMARY_MODEL, FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL]
-      : Date.now() < primaryModelCooldownUntil
-        ? [FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL]
-        : [FALLBACK_MODEL, PRIMARY_MODEL, FALLBACK_MODEL, FALLBACK_MODEL];
-  let lastError: unknown;
+      : [FALLBACK_MODEL, FALLBACK_MODEL, FALLBACK_MODEL];
 
+  let lastError: unknown;
   for (let idx = 0; idx < candidateModels.length; idx++) {
     const model = candidateModels[idx];
-    if (options?.isAborted?.()) {
-      throw new Error('Request aborted');
-    }
-
     try {
-      const response = await callModel(model, !searchUnavailable);
-      return { response, modelUsed: model, searchUnavailable };
+      const response = await callModel(model);
+      return { response, modelUsed: model };
     } catch (err) {
       lastError = err;
-      if (options?.isAborted?.() || isAuthOrInvalidError(err)) {
+      if (isAuthOrInvalidError(err)) {
         throw err;
       }
-
-      if (hasSearchTool && !searchUnavailable && isQuotaError(err)) {
-        searchUnavailable = true;
-        searchGroundingCooldownUntil = Date.now() + 300_000;
-        options?.onFallback?.(
-          'Google Search grounding quota unavailable on current key — switching to analytical synthesis'
-        );
-        try {
-          const response = await callModel(model, false);
-          return { response, modelUsed: model, searchUnavailable };
-        } catch (innerErr) {
-          lastError = innerErr;
-          if (!isTransientOrTimeout(innerErr) && !isQuotaError(innerErr)) {
-            throw innerErr;
-          }
-        }
-      } else if (!isTransientOrTimeout(err) && !isQuotaError(err)) {
+      if (!isTransientOrTimeout(err) && !isQuotaError(err)) {
         throw err;
       }
-
       if (model === PRIMARY_MODEL) {
-        primaryModelCooldownUntil = isDailyQuotaError(lastError)
+        primaryModelCooldownUntil = isDailyQuotaError(err)
           ? Date.now() + 3_600_000
           : Date.now() + 180_000;
       }
-
       if (idx < candidateModels.length - 1) {
         const nextModel = candidateModels[idx + 1];
-        const parsedWait = isQuotaError(lastError) ? parseRetryDelayMs(lastError) : null;
+        const parsedWait = isQuotaError(err) ? parseRetryDelayMs(err) : null;
         const waitMs =
           nextModel !== model
             ? 300
-            : parsedWait ?? (isQuotaError(lastError) ? 8000 : idx === 0 ? 1500 : 3000);
-
-        if (nextModel !== model) {
-          options?.onFallback?.(`Switching to ${nextModel} due to upstream demand`);
-        } else {
-          options?.onFallback?.(
-            `Rate limit / upstream busy — retrying ${nextModel} in ${(waitMs / 1000).toFixed(0)}s`
-          );
-        }
+            : parsedWait ?? (isQuotaError(err) ? 6000 : 1500);
         await new Promise((r) => setTimeout(r, waitMs));
       }
     }
   }
 
   throw lastError;
-}
-
-async function streamWithFallback(
-  ai: GoogleGenAI,
-  params: {
-    contents: string;
-    systemInstruction: string;
-    thinkingLevel?: ThinkingLevel;
-  },
-  options?: {
-    preferredModel?: string;
-    isAborted?: () => boolean;
-    onFallback?: (reason: string) => void;
-  }
-) {
-  if (options?.isAborted?.()) {
-    throw new Error('Request aborted');
-  }
-
-  const startModel = getPreferredStartModel(options?.preferredModel);
-
-  const openStream = (model: string) =>
-    withTimeout(
-      ai.models.generateContentStream({
-        model,
-        contents: params.contents,
-        config: {
-          systemInstruction: params.systemInstruction,
-          ...(model === PRIMARY_MODEL && params.thinkingLevel
-            ? { thinkingConfig: { thinkingLevel: params.thinkingLevel } }
-            : {}),
-        },
-      }),
-      model === PRIMARY_MODEL ? PRIMARY_TIMEOUT_MS : 25000,
-      model
-    );
-
-  try {
-    return await openStream(startModel);
-  } catch (err) {
-    if (options?.isAborted?.() || isAuthOrInvalidError(err)) {
-      throw err;
-    }
-    if (startModel === PRIMARY_MODEL && isTransientOrTimeout(err)) {
-      primaryModelCooldownUntil = Date.now() + 120_000;
-    }
-    const nextModel =
-      startModel === PRIMARY_MODEL
-        ? FALLBACK_MODEL
-        : Date.now() < primaryModelCooldownUntil
-          ? FALLBACK_MODEL
-          : PRIMARY_MODEL;
-    options?.onFallback?.(`Pacing synthesis stream with ${nextModel}`);
-    try {
-      await new Promise((r) => setTimeout(r, isQuotaError(err) ? 6000 : 1500));
-      return await openStream(nextModel);
-    } catch (fallbackErr) {
-      if (isQuotaError(fallbackErr) || isTransientOrTimeout(fallbackErr)) {
-        await new Promise((r) => setTimeout(r, 5000));
-        return await openStream(FALLBACK_MODEL);
-      }
-      throw fallbackErr;
-    }
-  }
 }
 
 function safeJsonParse<T>(rawText: string, fallback: T): T {
@@ -348,131 +230,168 @@ function safeJsonParse<T>(rawText: string, fallback: T): T {
   }
 }
 
-function extractDomain(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.hostname.replace(/^www\./, '');
-  } catch {
-    return 'web-source';
-  }
-}
-
-class SourceRegistry {
-  private byUrl = new Map<string, SourceCitation>();
-  private ordered: SourceCitation[] = [];
-
-  addFromGrounding(
-    chunks: Array<{ web?: { uri?: string; title?: string } }> | undefined,
-    trackTitle?: string
-  ): SourceCitation[] {
-    if (!chunks || !Array.isArray(chunks)) return [];
-    const addedForCall: SourceCitation[] = [];
-
-    for (const chunk of chunks) {
-      const uri = chunk.web?.uri?.trim();
-      if (!uri) continue;
-
-      const existing = this.byUrl.get(uri);
-      if (existing) {
-        if (!addedForCall.some((s) => s.id === existing.id)) {
-          addedForCall.push(existing);
-        }
-        continue;
-      }
-
-      const citation: SourceCitation = {
-        id: this.ordered.length + 1,
-        title: chunk.web?.title?.trim() || extractDomain(uri),
-        url: uri,
-        domain: extractDomain(uri),
-        trackTitle,
+function mapCustomFieldTypeToGemini(fieldType: string): Schema {
+  switch (fieldType) {
+    case 'number':
+    case 'currency':
+      return { type: Type.NUMBER, nullable: true };
+    case 'boolean':
+      return { type: Type.BOOLEAN, nullable: true };
+    case 'list':
+      return {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
       };
-      this.byUrl.set(uri, citation);
-      this.ordered.push(citation);
-      addedForCall.push(citation);
+    default:
+      return { type: Type.STRING, nullable: true };
+  }
+}
+
+function buildExtractionSchema(customSchema?: CustomSchema | null): Schema {
+  const customFieldProperties: Record<string, Schema> = {};
+  if (customSchema && Array.isArray(customSchema.fields)) {
+    for (const field of customSchema.fields) {
+      if (!field.key) continue;
+      customFieldProperties[field.key] = {
+        ...mapCustomFieldTypeToGemini(field.type),
+        description: `${field.label}${field.description ? ` — ${field.description}` : ''}`,
+      };
     }
-
-    return addedForCall;
   }
 
-  all(): SourceCitation[] {
-    return [...this.ordered];
-  }
-}
+  const hasCustomFields = Object.keys(customFieldProperties).length > 0;
 
-function formatNow(): string {
-  return new Date().toISOString();
-}
-
-function buildPlanSchema() {
   return {
     type: Type.OBJECT,
     properties: {
-      reportTitle: {
-        type: Type.STRING,
-        description: 'Crisp editorial title for the final research report.',
+      header: {
+        type: Type.OBJECT,
+        properties: {
+          documentType: { type: Type.STRING },
+          vendorName: { type: Type.STRING },
+          vendorAddress: { type: Type.STRING },
+          vendorTaxId: { type: Type.STRING },
+          customerName: { type: Type.STRING },
+          documentNumber: { type: Type.STRING },
+          issueDate: { type: Type.STRING },
+          dueDate: { type: Type.STRING },
+          currency: { type: Type.STRING },
+          paymentMethod: { type: Type.STRING },
+        },
+        required: [
+          'documentType',
+          'vendorName',
+          'vendorAddress',
+          'vendorTaxId',
+          'customerName',
+          'documentNumber',
+          'issueDate',
+          'dueDate',
+          'currency',
+          'paymentMethod',
+        ],
       },
-      objective: {
-        type: Type.STRING,
-        description: 'Clear one-sentence core research objective.',
+      financials: {
+        type: Type.OBJECT,
+        properties: {
+          subtotal: { type: Type.NUMBER, nullable: true },
+          taxAmount: { type: Type.NUMBER, nullable: true },
+          taxRatePercent: { type: Type.NUMBER, nullable: true },
+          shippingAmount: { type: Type.NUMBER, nullable: true },
+          discountAmount: { type: Type.NUMBER, nullable: true },
+          tipAmount: { type: Type.NUMBER, nullable: true },
+          totalAmount: { type: Type.NUMBER, nullable: true },
+        },
+        required: [
+          'subtotal',
+          'taxAmount',
+          'taxRatePercent',
+          'shippingAmount',
+          'discountAmount',
+          'tipAmount',
+          'totalAmount',
+        ],
       },
-      executiveFocus: {
-        type: Type.STRING,
-        description: 'Target decision-maker framing and analytical scope.',
-      },
-      tracks: {
+      lineItems: {
         type: Type.ARRAY,
         items: {
           type: Type.OBJECT,
           properties: {
-            id: { type: Type.STRING },
-            title: { type: Type.STRING },
-            angle: { type: Type.STRING },
-            searchQueries: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-            },
-            rationale: { type: Type.STRING },
+            sku: { type: Type.STRING },
+            description: { type: Type.STRING },
+            quantity: { type: Type.NUMBER },
+            unitPrice: { type: Type.NUMBER },
+            taxAmount: { type: Type.NUMBER },
+            lineTotal: { type: Type.NUMBER },
           },
-          required: ['id', 'title', 'angle', 'searchQueries', 'rationale'],
+          required: [
+            'sku',
+            'description',
+            'quantity',
+            'unitPrice',
+            'taxAmount',
+            'lineTotal',
+          ],
         },
       },
-    },
-    required: ['reportTitle', 'objective', 'executiveFocus', 'tracks'],
-  };
-}
-
-function buildCriticSchema() {
-  return {
-    type: Type.OBJECT,
-    properties: {
-      coverageSummary: {
-        type: Type.STRING,
-        description: 'Overall evaluation of evidence strength and completeness.',
-      },
-      consensusPoints: {
+      extraFields: {
         type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-      identifiedGaps: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-      verificationQuery: {
-        type: Type.STRING,
         description:
-          'A targeted web search query to verify an open claim or fill the most important gap, or empty string if coverage is sufficient.',
+          'Additional key-value fields found on forms, IDs, contracts, or shipping slips (e.g., PO reference, card last 4 digits, tracking ID, EIN).',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            key: { type: Type.STRING },
+            value: { type: Type.STRING },
+          },
+          required: ['key', 'value'],
+        },
+      },
+      ...(hasCustomFields
+        ? {
+            customFields: {
+              type: Type.OBJECT,
+              properties: customFieldProperties,
+            },
+          }
+        : {}),
+      anomalies: {
+        type: Type.ARRAY,
+        description:
+          'Concrete data quality observations or discrepancies noticed on the document (e.g., duplicate line item, blurred figure, missing tax ID, handwritten adjustment). Empty array if clean.',
+        items: { type: Type.STRING },
+      },
+      rawSummary: {
+        type: Type.STRING,
+        description: 'Concise 1-2 sentence executive summary of the document.',
       },
     },
     required: [
-      'coverageSummary',
-      'consensusPoints',
-      'identifiedGaps',
-      'verificationQuery',
+      'header',
+      'financials',
+      'lineItems',
+      'extraFields',
+      ...(hasCustomFields ? ['customFields'] : []),
+      'anomalies',
+      'rawSummary',
     ],
   };
 }
 
+function toFiniteNumberOrNull(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : null;
+}
+
+function toFiniteNumber(val: unknown, fallback = 0): number {
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Node ZIP generator for full project download
+// ---------------------------------------------------------------------------
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
@@ -585,10 +504,10 @@ function buildZipArchive(files: Array<{ relPath: string; content: Buffer }>): Bu
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true, timestamp: formatNow() });
+    res.json({ ok: true, timestamp: new Date().toISOString() });
   });
 
   app.get('/api/project-zip', (_req: Request, res: Response) => {
@@ -598,7 +517,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="meridian-research-project.zip"'
+        'attachment; filename="ledgerlens-document-extractor.zip"'
       );
       res.setHeader('Content-Length', String(zipBuffer.length));
       res.send(zipBuffer);
@@ -607,601 +526,158 @@ async function startServer() {
     }
   });
 
-  app.post('/api/research/stream', async (req: Request, res: Response) => {
-    const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
-    const focus = typeof req.body?.focus === 'string' ? req.body.focus.trim() : '';
-    const depthInput = req.body?.depth as ResearchDepth | undefined;
-    const depth: ResearchDepth =
-      depthInput === 'brief' || depthInput === 'deep' ? depthInput : 'standard';
-
-    const seedUrls: string[] = Array.isArray(req.body?.seedUrls)
-      ? req.body.seedUrls
-          .filter((u: unknown): u is string => typeof u === 'string')
-          .map((u: string) => u.trim())
-          .filter((u: string) => /^https?:\/\//i.test(u))
-          .slice(0, 5)
-      : [];
-
-    if (rawQuery.length < 3) {
-      res.status(400).json({ error: 'Please enter a research topic of at least 3 characters.' });
-      return;
-    }
-
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
-
-    let aborted = false;
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        aborted = true;
-      }
-    });
-
-    const keepAliveTimer = setInterval(() => {
-      if (!aborted && !res.writableEnded) {
-        res.write(': keepalive\n\n');
-      }
-    }, 8000);
-
-    const sendEvent = (event: string, data: unknown) => {
-      if (aborted || res.writableEnded) return;
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
-    const emitStatus = (agent: AgentRole, status: AgentStatus) => {
-      sendEvent('agent_status', { agent, status });
-    };
-
-    const emitLog = (
-      agent: AgentRole,
-      agentLabel: string,
-      message: string,
-      detail?: string
-    ) => {
-      sendEvent('log', {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        timestamp: formatNow(),
-        agent,
-        agentLabel,
-        message,
-        detail,
-      });
-    };
-
+  app.post('/api/extract', async (req: Request, res: Response) => {
     const startedAt = Date.now();
-    const registry = new SourceRegistry();
-    let searchGroundingDisabled = !isSearchGroundingAvailable();
-    let preferredModel: string = getPreferredStartModel();
-
     try {
-      const ai = getAiClient();
-      const trackCount = depth === 'brief' ? 2 : depth === 'deep' ? 4 : 3;
+      const mimeTypeRaw =
+        typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim().toLowerCase() : '';
+      const mimeType = mimeTypeRaw === 'image/jpg' ? 'image/jpeg' : mimeTypeRaw;
+      const base64Data =
+        typeof req.body?.base64Data === 'string' ? req.body.base64Data.trim() : '';
+      const fileName =
+        typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : 'document';
+      const preset = (
+        typeof req.body?.preset === 'string' ? req.body.preset : 'auto'
+      ) as DocumentPreset;
+      const customSchema = req.body?.customSchema as CustomSchema | undefined;
 
-      // ------------------------------------------------------------------
-      // STAGE 1: Lead Strategist (Planner Agent)
-      // ------------------------------------------------------------------
-      emitStatus('strategist', 'running');
-      emitLog(
-        'strategist',
-        'Lead Strategist',
-        `Decomposing research question into ${trackCount} specialized investigation tracks`,
-        focus ? `Focus framing: ${focus}` : undefined
-      );
-
-      const planPrompt = [
-        `You are the Lead Research Strategist in a multi-agent research system.`,
-        `User Research Topic: "${rawQuery}"`,
-        focus ? `Target Audience / Analytical Focus: "${focus}"` : '',
-        seedUrls.length > 0 ? `User Provided Reference URLs: ${seedUrls.join(', ')}` : '',
-        `Research Depth: ${depth.toUpperCase()} (design exactly ${trackCount} distinct, non-overlapping research tracks).`,
-        `For each track, provide a crisp title, an analytical angle, 2-3 concrete web search queries, and why this track matters.`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const { response: planResponse, modelUsed: planModel } = await generateWithFallback(
-        ai,
-        {
-          contents: planPrompt,
-          systemInstruction:
-            'Design rigorous, non-overlapping research plans for parallel autonomous web researchers. Always return valid JSON matching the schema.',
-          responseMimeType: 'application/json',
-          responseSchema: buildPlanSchema(),
-          thinkingLevel: ThinkingLevel.LOW,
-        },
-        {
-          preferredModel,
-          isAborted: () => aborted,
-          onFallback: (reason) => emitLog('strategist', 'Lead Strategist', reason),
-        }
-      );
-      preferredModel = planModel;
-
-      if (aborted) return;
-
-      const parsedPlan = safeJsonParse<Partial<ResearchPlan>>(
-        planResponse.text ?? '{}',
-        {}
-      );
-      const plan: ResearchPlan = {
-        reportTitle: parsedPlan.reportTitle || rawQuery,
-        objective: parsedPlan.objective || rawQuery,
-        executiveFocus: parsedPlan.executiveFocus || focus || 'Comprehensive executive synthesis',
-        tracks:
-          Array.isArray(parsedPlan.tracks) && parsedPlan.tracks.length > 0
-            ? parsedPlan.tracks.slice(0, trackCount).map((t, idx) => ({
-                id: t.id || `track-${idx + 1}`,
-                title: t.title || `Investigation Track ${idx + 1}`,
-                angle: t.angle || '',
-                searchQueries: Array.isArray(t.searchQueries)
-                  ? t.searchQueries.slice(0, 3)
-                  : [rawQuery],
-                rationale: t.rationale || '',
-              }))
-            : Array.from({ length: trackCount }).map((_, idx) => ({
-                id: `track-${idx + 1}`,
-                title: `Investigation Track ${idx + 1}`,
-                angle: rawQuery,
-                searchQueries: [rawQuery],
-                rationale: 'Core thematic investigation',
-              })),
-      };
-
-      sendEvent('plan', plan);
-      emitStatus('strategist', 'completed');
-      emitLog(
-        'strategist',
-        'Lead Strategist',
-        `Research blueprint approved: "${plan.reportTitle}"`,
-        `${plan.tracks.length} parallel tracks queued`
-      );
-
-      // ------------------------------------------------------------------
-      // STAGE 2: Field Researchers (Google Search Grounded)
-      // ------------------------------------------------------------------
-      emitStatus('researcher', 'running');
-      emitLog(
-        'researcher',
-        'Field Researchers',
-        `Dispatching ${plan.tracks.length} investigation agents`
-      );
-
-      const runTrack = async (track: ResearchPlan['tracks'][number], index: number): Promise<TrackFinding> => {
-        if (aborted) {
-          return {
-            trackId: track.id,
-            trackTitle: track.title,
-            summary: '',
-            keyFacts: [],
-            searchQueriesUsed: [],
-            sources: [],
-          };
-        }
-
-        emitLog(
-          'researcher',
-          `Researcher 0${index + 1}`,
-          `Investigating: ${track.title}`,
-          track.searchQueries.join(' · ')
-        );
-
-        const includeSeedUrls = index === 0 && seedUrls.length > 0;
-        const tools: Array<Record<string, unknown>> = [];
-        if (!searchGroundingDisabled && isSearchGroundingAvailable()) {
-          tools.push({ googleSearch: {} });
-        }
-        if (includeSeedUrls) {
-          tools.push({ urlContext: {} });
-        }
-
-        const researchPrompt = [
-          `Research Objective: ${plan.objective}`,
-          `Your Assigned Track: ${track.title}`,
-          `Analytical Angle: ${track.angle}`,
-          `Focus Queries: ${track.searchQueries.join('; ')}`,
-          includeSeedUrls
-            ? `Examine and incorporate relevant facts from these user-provided URLs: ${seedUrls.join(', ')}`
-            : '',
-          `Instructions:`,
-          `1. Gather verifiable facts, quantitative figures, dates, and primary viewpoints.`,
-          `2. Write a structured analytical brief with:`,
-          `   - A concise synthesis paragraph (3-5 sentences).`,
-          `   - 4 to 6 crisp, evidence-backed bullet points starting with "- " containing concrete data, benchmarks, or named entities.`,
-          `   - Note any disagreements or caveats across sources.`,
-        ]
-          .filter(Boolean)
-          .join('\n');
-
-        let searchNoticeLogged = false;
-        const { response, modelUsed, searchUnavailable } = await generateWithFallback(
-          ai,
-          {
-            contents: researchPrompt,
-            systemInstruction:
-              'You are a meticulous investigative researcher. Rely strictly on verifiable facts, concrete mechanisms, dates, and quantitative evidence.',
-            tools: tools.length > 0 ? tools : undefined,
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-          {
-            preferredModel,
-            isAborted: () => aborted,
-            onFallback: (reason) => {
-              if (!searchNoticeLogged) {
-                searchNoticeLogged = true;
-                emitLog('researcher', `Researcher 0${index + 1}`, reason);
-              }
-            },
-          }
-        );
-        preferredModel = modelUsed;
-
-        if (searchUnavailable) {
-          searchGroundingDisabled = true;
-        }
-
-        const rawText = (response.text ?? '').trim();
-        const groundingMeta = response.candidates?.[0]?.groundingMetadata;
-        const chunks = groundingMeta?.groundingChunks as
-          | Array<{ web?: { uri?: string; title?: string } }>
-          | undefined;
-        const queriesUsed = Array.isArray(groundingMeta?.webSearchQueries)
-          ? (groundingMeta.webSearchQueries as string[])
-          : track.searchQueries;
-
-        const trackSources = registry.addFromGrounding(chunks, track.title);
-
-        const lines = rawText.split('\n').map((l) => l.trim());
-        const bullets = lines
-          .filter((l) => l.startsWith('- ') || l.startsWith('* '))
-          .map((l) => l.replace(/^[-*]\s+/, '').trim())
-          .slice(0, 6);
-        const summaryLines = lines.filter(
-          (l) => l.length > 0 && !l.startsWith('- ') && !l.startsWith('* ') && !l.startsWith('#')
-        );
-
-        const finding: TrackFinding = {
-          trackId: track.id,
-          trackTitle: track.title,
-          summary: summaryLines.slice(0, 3).join(' ') || rawText.slice(0, 500),
-          keyFacts: bullets.length > 0 ? bullets : [rawText.slice(0, 300)],
-          searchQueriesUsed: queriesUsed,
-          sources: trackSources,
-        };
-
-        if (!aborted) {
-          sendEvent('finding', { finding, allSources: registry.all() });
-          emitLog(
-            'researcher',
-            `Researcher 0${index + 1}`,
-            `Completed "${track.title}"`,
-            trackSources.length > 0
-              ? `${trackSources.length} web sources indexed`
-              : 'Analytical brief compiled'
-          );
-        }
-
-        return finding;
-      };
-
-      // Run Track 1 first to probe search grounding availability, then run remaining tracks cleanly
-      const findings: TrackFinding[] = [];
-      if (plan.tracks.length > 0) {
-        findings.push(await runTrack(plan.tracks[0], 0));
-      }
-      if (plan.tracks.length > 1 && !aborted) {
-        const rest = await Promise.all(
-          plan.tracks.slice(1).map((track, idx) => runTrack(track, idx + 1))
-        );
-        findings.push(...rest);
+      if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+        res.status(400).json({
+          error:
+            'Unsupported file format. Please upload PNG, JPEG, WEBP, GIF, or PDF documents.',
+        });
+        return;
       }
 
-      if (aborted) return;
-      emitStatus('researcher', 'completed');
-
-      // ------------------------------------------------------------------
-      // STAGE 3: Verification & Gap Critic Agent
-      // ------------------------------------------------------------------
-      emitStatus('critic', 'running');
-      emitLog(
-        'critic',
-        'Verification Critic',
-        'Auditing cross-track evidence for gaps, contradictions, and unverified claims'
-      );
-
-      const findingsDigest = findings
-        .map(
-          (f) =>
-            `### Track: ${f.trackTitle}\nSummary: ${f.summary}\nKey Facts:\n${f.keyFacts
-              .map((k) => `- ${k}`)
-              .join('\n')}${
-              f.sources.length > 0
-                ? `\nSources (${f.sources.length}): ${f.sources
-                    .map((s) => `[${s.id}] ${s.title} (${s.domain})`)
-                    .join(', ')}`
-                : ''
-            }`
-        )
-        .join('\n\n');
-
-      const { response: criticResponse, modelUsed: criticModel } = await generateWithFallback(
-        ai,
-        {
-          contents: [
-            `Original Research Question: "${rawQuery}"`,
-            `Objective: ${plan.objective}`,
-            `Collected Field Findings:\n${findingsDigest}`,
-            `Critically evaluate coverage, list 3-4 consensus points, list 2-3 remaining gaps/caveats, and propose ONE targeted verification search query if a major claim or data gap needs corroboration (or "" if none needed).`,
-          ].join('\n\n'),
-          systemInstruction:
-            'You are an adversarial research critic and fact-checker. Identify blind spots, temporal caveats, or missing comparative metrics. Return valid JSON matching the schema.',
-          responseMimeType: 'application/json',
-          responseSchema: buildCriticSchema(),
-          thinkingLevel: ThinkingLevel.LOW,
-        },
-        {
-          preferredModel,
-          isAborted: () => aborted,
-          onFallback: (reason) => emitLog('critic', 'Verification Critic', reason),
-        }
-      );
-      preferredModel = criticModel;
-
-      if (aborted) return;
-
-      const parsedCritic = safeJsonParse<{
-        coverageSummary?: string;
-        consensusPoints?: string[];
-        identifiedGaps?: string[];
-        verificationQuery?: string;
-      }>(criticResponse.text ?? '{}', {});
-
-      const verificationQuery = parsedCritic.verificationQuery?.trim() || null;
-      const critic: CriticAssessment = {
-        coverageSummary:
-          parsedCritic.coverageSummary || 'Evidence gathered across primary investigation tracks.',
-        consensusPoints: Array.isArray(parsedCritic.consensusPoints)
-          ? parsedCritic.consensusPoints
-          : [],
-        identifiedGaps: Array.isArray(parsedCritic.identifiedGaps)
-          ? parsedCritic.identifiedGaps
-          : [],
-        verificationQuery,
-      };
-
-      if (depth !== 'brief' && verificationQuery) {
-        emitLog(
-          'critic',
-          'Verification Critic',
-          'Running autonomous supplemental verification pass',
-          verificationQuery
-        );
-
-        const { response: verifyResponse } = await generateWithFallback(
-          ai,
-          {
-            contents: `Verify and gather specific evidence for: "${verificationQuery}" in the context of "${rawQuery}". Provide concise, factual findings with numbers and dates where available.`,
-            tools: !searchGroundingDisabled ? [{ googleSearch: {} }] : undefined,
-            thinkingLevel: ThinkingLevel.LOW,
-          },
-          { preferredModel, isAborted: () => aborted }
-        );
-
-        const verifyChunks = verifyResponse.candidates?.[0]?.groundingMetadata?.groundingChunks as
-          | Array<{ web?: { uri?: string; title?: string } }>
-          | undefined;
-        const verifySources = registry.addFromGrounding(verifyChunks, 'Critic Verification');
-        critic.verificationFinding = (verifyResponse.text ?? '').trim();
-        critic.verificationSources = verifySources;
+      if (!base64Data || base64Data.length < 32) {
+        res.status(400).json({ error: 'Uploaded document data is empty or invalid.' });
+        return;
       }
 
-      if (aborted) return;
-      sendEvent('critic', { critic, allSources: registry.all() });
-      emitStatus('critic', 'completed');
-      emitLog(
-        'critic',
-        'Verification Critic',
-        'Audit complete — ready for final synthesis',
-        registry.all().length > 0
-          ? `${registry.all().length} total verified sources available`
-          : 'Cross-track audit verified'
-      );
-
-      // ------------------------------------------------------------------
-      // STAGE 4: Principal Editor Agent (Streaming Synthesis)
-      // ------------------------------------------------------------------
-      emitStatus('editor', 'running');
-      emitLog(
-        'editor',
-        'Principal Editor',
-        'Synthesizing final research dossier',
-        `Formatting ${depth} executive report`
-      );
-
-      const allSources = registry.all();
-      const hasGroundedSources = allSources.length > 0;
-      const sourceCatalog = hasGroundedSources
-        ? allSources.map((s) => `[${s.id}] ${s.title} — ${s.url}`).join('\n')
-        : 'No external web URLs were indexed for this run.';
-
-      const editorWordGuidance =
-        depth === 'brief'
-          ? 'Target approximately 700-1,000 words. Be crisp, dense, and executive.'
-          : depth === 'deep'
-            ? 'Target approximately 1,600-2,200 words. Provide deep analytical rigor, nuanced trade-offs, and detailed comparative tables.'
-            : 'Target approximately 1,100-1,500 words. Balance depth with clear executive scannability.';
-
-      const citationInstruction = hasGroundedSources
-        ? '6. Do NOT append a References/Sources list at the bottom—the UI renders an interactive citation ledger directly from the source registry. Cite claims inline using bracketed numbers like [1] or [2, 4] matching ONLY IDs from the Available Numbered Sources list.'
-        : '6. Do NOT invent or output bracketed numeric citations like [1] or [2], and do NOT fabricate URLs or a References section at the bottom.';
-
-      const editorPrompt = [
-        `# Synthesis Task`,
-        `Write an authoritative, publication-grade research report titled: "${plan.reportTitle}"`,
-        `Original Prompt: "${rawQuery}"`,
-        focus ? `Target Focus: ${focus}` : '',
-        `${editorWordGuidance}`,
-        ``,
-        `## Grounded Evidence by Track`,
-        findings
-          .map(
-            (f) =>
-              `### ${f.trackTitle}\n${f.summary}\nKey Findings:\n${f.keyFacts
-                .map((k) => `- ${k}`)
-                .join('\n')}${
-                f.sources.length > 0
-                  ? `\nTrack Sources: ${f.sources.map((s) => `[${s.id}]`).join(' ')}`
-                  : ''
-              }`
-          )
-          .join('\n\n'),
-        ``,
-        `## Critic Audit & Verification`,
-        `Coverage: ${critic.coverageSummary}`,
-        `Consensus Points: ${critic.consensusPoints.join(' | ')}`,
-        `Gaps & Caveats: ${critic.identifiedGaps.join(' | ')}`,
-        critic.verificationFinding
-          ? `Supplemental Verification (${critic.verificationQuery}): ${critic.verificationFinding}`
-          : '',
-        ``,
-        `## Available Numbered Sources`,
-        sourceCatalog,
-        ``,
-        `## Required Report Structure (Clean GitHub-Flavored Markdown)`,
-        `1. Start directly with "## Executive Summary" (do not repeat the H1 title, as the UI displays the title header above the prose).`,
-        `2. Include well-structured thematic "##" sections covering each core dimension of the research.`,
-        `3. Include at least one clean Markdown comparison table summarizing key dimensions, metrics, or trade-offs.`,
-        `4. Include "## Cross-Verification & Caveats" addressing contradictions, uncertainty, and data limitations identified by the critic.`,
-        `5. End with "## Strategic Outlook & Recommendations" with concrete, actionable takeaways.`,
-        citationInstruction,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const editorSystemInstruction =
-        'You are a Principal Research Editor at an institutional think tank. Write crisp, analytical, objective prose with zero fluff, zero meta-commentary about being an AI, and strict grounding in the supplied evidence.';
-
-      let accumulatedReport = '';
-      let streamCompleted = false;
-
-      for (let streamAttempt = 1; streamAttempt <= 3 && !streamCompleted && !aborted; streamAttempt++) {
-        const promptForAttempt =
-          accumulatedReport.length === 0
-            ? editorPrompt
-            : `${editorPrompt}\n\n## Partial Draft Already Output (Continue seamlessly from the exact point where the text stopped without repeating earlier headings)\n${accumulatedReport.slice(-1200)}`;
-
-        try {
-          const streamResult = await streamWithFallback(
-            ai,
-            {
-              contents: promptForAttempt,
-              systemInstruction: editorSystemInstruction,
-              thinkingLevel: ThinkingLevel.MEDIUM,
-            },
-            {
-              preferredModel,
-              isAborted: () => aborted,
-              onFallback: (reason) => emitLog('editor', 'Principal Editor', reason),
-            }
-          );
-
-          for await (const chunk of streamResult) {
-            if (aborted) break;
-            const delta = chunk.text;
-            if (delta) {
-              accumulatedReport += delta;
-              sendEvent('report_chunk', { delta });
-            }
-          }
-          streamCompleted = true;
-        } catch (streamErr) {
-          if (aborted || isAuthOrInvalidError(streamErr)) {
-            throw streamErr;
-          }
-          if (streamAttempt === 3 || (!isTransientOrTimeout(streamErr) && !isQuotaError(streamErr))) {
-            throw streamErr;
-          }
-          emitLog(
-            'editor',
-            'Principal Editor',
-            `Stream interrupted by upstream demand — resuming synthesis (attempt ${streamAttempt + 1})`
-          );
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-      }
-
-      if (aborted) return;
-
-      const durationMs = Date.now() - startedAt;
-      emitStatus('editor', 'completed');
-      emitLog(
-        'editor',
-        'Principal Editor',
-        `Dossier finalized in ${(durationMs / 1000).toFixed(1)}s`,
-        hasGroundedSources
-          ? `${allSources.length} verified citations linked`
-          : 'Synthesized executive dossier complete'
-      );
-      sendEvent('done', {
-        durationMs,
-        sources: allSources,
-      });
-      res.end();
-    } catch (error) {
-      const msg = getErrorMessage(error);
-      emitLog('editor', 'Pipeline', 'Research pipeline halted', msg);
-      sendEvent('pipeline_error', { error: msg });
-      res.end();
-    } finally {
-      clearInterval(keepAliveTimer);
-    }
-  });
-
-  app.post('/api/research/followup', async (req: Request, res: Response) => {
-    try {
-      const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-      const reportTitle =
-        typeof req.body?.reportTitle === 'string' ? req.body.reportTitle.trim() : 'Research Report';
-      const reportMarkdown =
-        typeof req.body?.reportMarkdown === 'string' ? req.body.reportMarkdown : '';
-      const existingSources = Array.isArray(req.body?.sources)
-        ? (req.body.sources as SourceCitation[])
-        : [];
-
-      if (question.length < 2) {
-        res.status(400).json({ error: 'Please provide a follow-up question.' });
+      const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
+      if (estimatedBytes > 15 * 1024 * 1024) {
+        res.status(400).json({
+          error: 'File exceeds the 15 MB limit. Please upload a smaller image or PDF.',
+        });
         return;
       }
 
       const ai = getAiClient();
-      const { response } = await generateWithFallback(ai, {
-        contents: [
-          `Report Title: ${reportTitle}`,
-          `Report Content:\n${reportMarkdown.slice(0, 14000)}`,
-          existingSources.length > 0
-            ? `Existing Citations:\n${existingSources
-                .map((s) => `[${s.id}] ${s.title} (${s.url})`)
-                .join('\n')}`
-            : '',
-          `User Follow-Up Question: "${question}"`,
-          `Answer clearly and concisely based on the dossier above. Keep the response focused (2-4 paragraphs or crisp bullets).`,
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
-        tools: [{ googleSearch: {} }],
-        thinkingLevel: ThinkingLevel.LOW,
+      const responseSchema = buildExtractionSchema(
+        preset === 'custom' ? customSchema : null
+      );
+
+      const presetInstructions: Record<DocumentPreset, string> = {
+        auto: 'Automatically classify the document type (Invoice, Receipt, Purchase Order, Form, ID, Contract, or Logistics Document) and extract all structured header, financial, and line-item data.',
+        invoice:
+          'Treat this as a Commercial/Vendor Invoice. Extract supplier details, invoice number, issue & due dates, payment terms, all itemized line rows, subtotal, tax, shipping/discounts, and total due.',
+        receipt:
+          'Treat this as a Retail, Dining, or Travel Receipt. Note that receipts may be skewed or thermal-printed; extract merchant name, date/time, card/payment method, itemized items, subtotal, tax, tip (distinguish actual paid Tip from Suggested Tip tables), and final total.',
+        purchase_order:
+          'Treat this as a Purchase Order (PO). Extract buyer/issuer, vendor, PO number, issue & delivery dates, SKU codes, quantities, unit prices, shipping, tax, and order total.',
+        form_id:
+          'Treat this as a Structured Form, Tax Document, Contract, or ID. Capture key header identifiers in `header` and place every distinct labeled field or checkbox value into `extraFields`.',
+        custom: customSchema
+          ? `Extract both standard header context and the exact user-defined fields in \`customFields\` for schema "${customSchema.name}": ${customSchema.fields
+              .map((f) => `${f.key} (${f.type}): ${f.description || f.label}`)
+              .join('; ')}.`
+          : 'Extract all relevant structured fields accurately.',
+      };
+
+      const prompt = [
+        `Document Filename: "${fileName}"`,
+        `Extraction Profile: ${presetInstructions[preset] || presetInstructions.auto}`,
+        `Rules:`,
+        `1. Transcribe numbers, currencies (3-letter ISO code like USD, EUR, GBP), dates (YYYY-MM-DD when unambiguous, otherwise as printed), and SKUs with zero guessing.`,
+        `2. For \`lineItems\`, extract EVERY printed line row exactly as shown—never drop or merge duplicate rows; if a row appears twice on the page, report both rows and flag the potential duplicate in \`anomalies\`.`,
+        `3. Do NOT fabricate numbers to force totals to balance. Report the exact printed \`subtotal\`, \`taxAmount\`, \`shippingAmount\`, \`discountAmount\`, \`tipAmount\`, and \`totalAmount\` (use null if absent).`,
+        `4. Use empty string "" for absent string fields in \`header\` and 0 for absent numeric \`taxAmount\` inside individual line items.`,
+        `5. In \`anomalies\`, list any arithmetic discrepancy, illegible/cropped text, handwritten edits, or duplicate lines you observe.`,
+      ].join('\n');
+
+      const { response, modelUsed } = await generateMultimodalWithFallback(ai, {
+        mimeType,
+        base64Data,
+        prompt,
+        systemInstruction:
+          'You are a high-precision financial & document Vision-Language extraction engine. Return strictly valid JSON matching the schema without inventing unseen values.',
+        responseSchema,
       });
 
-      const registry = new SourceRegistry();
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks as
-        | Array<{ web?: { uri?: string; title?: string } }>
-        | undefined;
-      const newSources = registry.addFromGrounding(chunks, 'Follow-up Search');
+      const rawParsed = safeJsonParse<Record<string, unknown>>(response.text ?? '{}', {});
+      const rawHeader = (rawParsed.header ?? {}) as Record<string, unknown>;
+      const rawFinancials = (rawParsed.financials ?? {}) as Record<string, unknown>;
+      const rawItems = Array.isArray(rawParsed.lineItems) ? rawParsed.lineItems : [];
+      const rawExtra = Array.isArray(rawParsed.extraFields) ? rawParsed.extraFields : [];
+      const rawCustom =
+        rawParsed.customFields && typeof rawParsed.customFields === 'object'
+          ? (rawParsed.customFields as Record<string, CustomFieldValue>)
+          : {};
+
+      const header: ExtractedHeader = {
+        documentType: String(rawHeader.documentType || 'Document'),
+        vendorName: String(rawHeader.vendorName || ''),
+        vendorAddress: String(rawHeader.vendorAddress || ''),
+        vendorTaxId: String(rawHeader.vendorTaxId || ''),
+        customerName: String(rawHeader.customerName || ''),
+        documentNumber: String(rawHeader.documentNumber || ''),
+        issueDate: String(rawHeader.issueDate || ''),
+        dueDate: String(rawHeader.dueDate || ''),
+        currency: String(rawHeader.currency || 'USD').toUpperCase().slice(0, 6) || 'USD',
+        paymentMethod: String(rawHeader.paymentMethod || ''),
+      };
+
+      const financials: ExtractedFinancials = {
+        subtotal: toFiniteNumberOrNull(rawFinancials.subtotal),
+        taxAmount: toFiniteNumberOrNull(rawFinancials.taxAmount),
+        taxRatePercent: toFiniteNumberOrNull(rawFinancials.taxRatePercent),
+        shippingAmount: toFiniteNumberOrNull(rawFinancials.shippingAmount),
+        discountAmount: toFiniteNumberOrNull(rawFinancials.discountAmount),
+        tipAmount: toFiniteNumberOrNull(rawFinancials.tipAmount),
+        totalAmount: toFiniteNumberOrNull(rawFinancials.totalAmount),
+      };
+
+      const lineItems: LineItem[] = rawItems.map((item, idx) => {
+        const rec = (item ?? {}) as Record<string, unknown>;
+        const qty = toFiniteNumber(rec.quantity, 1);
+        const unitPrice = toFiniteNumber(rec.unitPrice, 0);
+        const taxAmount = toFiniteNumber(rec.taxAmount, 0);
+        const lineTotal = toFiniteNumber(rec.lineTotal, qty * unitPrice + taxAmount);
+        return {
+          id: `li-${Date.now()}-${idx}`,
+          sku: String(rec.sku || ''),
+          description: String(rec.description || ''),
+          quantity: qty,
+          unitPrice,
+          taxAmount,
+          lineTotal,
+        };
+      });
+
+      const customFields: Record<string, CustomFieldValue> = { ...rawCustom };
+      for (const entry of rawExtra) {
+        const rec = (entry ?? {}) as Record<string, unknown>;
+        const key = String(rec.key || '').trim();
+        if (key && !(key in customFields)) {
+          customFields[key] = String(rec.value ?? '');
+        }
+      }
+
+      const anomalies = Array.isArray(rawParsed.anomalies)
+        ? rawParsed.anomalies.map((a) => String(a).trim()).filter(Boolean)
+        : [];
+
+      const rawSummary = String(rawParsed.rawSummary || '').trim();
 
       res.json({
-        answer: (response.text ?? '').trim(),
-        sources: newSources,
+        header,
+        financials,
+        lineItems,
+        customFields,
+        anomalies,
+        rawSummary,
+        modelUsed,
+        processingMs: Date.now() - startedAt,
       });
     } catch (error) {
       res.status(500).json({ error: getErrorMessage(error) });
@@ -1218,13 +694,13 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('/{*splat}', (_req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Meridian Research server listening on http://localhost:${PORT}`);
+    console.log(`LedgerLens server listening on http://localhost:${PORT}`);
   });
 }
 

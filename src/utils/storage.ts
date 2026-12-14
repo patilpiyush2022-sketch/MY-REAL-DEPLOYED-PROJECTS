@@ -1,10 +1,102 @@
-import type { ResearchDossier } from '../types/research';
+import type { CustomSchema, ExtractedDocument } from '../types/extractor';
 
-const STORAGE_KEY = 'meridian_research_dossiers_v1';
+const DOCS_STORAGE_KEY = 'ledgerlens_documents_v1';
+const SCHEMAS_STORAGE_KEY = 'ledgerlens_custom_schemas_v1';
 
-export function loadDossiers(): ResearchDossier[] {
+export const DEFAULT_CUSTOM_SCHEMAS: CustomSchema[] = [
+  {
+    id: 'schema-w9-tax',
+    name: 'Vendor W-9 / Tax Form',
+    description: 'Extracts legal entity name, tax classification, EIN/TIN, and certification signature details.',
+    updatedAt: '2026-12-14T00:00:00.000Z',
+    fields: [
+      {
+        id: 'f1',
+        key: 'legalName',
+        label: 'Legal Business Name',
+        type: 'text',
+        description: 'Name as shown on income tax return (Line 1)',
+        required: true,
+      },
+      {
+        id: 'f2',
+        key: 'taxClassification',
+        label: 'Tax Classification',
+        type: 'text',
+        description: 'Checked entity classification (e.g., LLC, C Corp, Sole Proprietor)',
+        required: true,
+      },
+      {
+        id: 'f3',
+        key: 'einOrTin',
+        label: 'EIN / TIN Number',
+        type: 'text',
+        description: 'Employer Identification Number or Taxpayer ID',
+        required: true,
+      },
+      {
+        id: 'f4',
+        key: 'isSigned',
+        label: 'Signature Present',
+        type: 'boolean',
+        description: 'Whether Part II certification is signed and dated',
+        required: true,
+      },
+    ],
+  },
+  {
+    id: 'schema-shipping-bol',
+    name: 'Freight Bill of Lading',
+    description: 'Extracts carrier details, tracking/BOL numbers, weight, and package counts.',
+    updatedAt: '2026-12-14T00:00:00.000Z',
+    fields: [
+      {
+        id: 'b1',
+        key: 'bolNumber',
+        label: 'BOL Number',
+        type: 'text',
+        description: 'Bill of Lading reference number',
+        required: true,
+      },
+      {
+        id: 'b2',
+        key: 'carrierName',
+        label: 'Carrier Name',
+        type: 'text',
+        description: 'Freight or logistics carrier name',
+        required: true,
+      },
+      {
+        id: 'b3',
+        key: 'grossWeightKg',
+        label: 'Gross Weight',
+        type: 'number',
+        description: 'Total shipment weight numeric value',
+        required: false,
+      },
+      {
+        id: 'b4',
+        key: 'packageCount',
+        label: 'Handling Units / Pallets',
+        type: 'number',
+        description: 'Total pallet or carton count',
+        required: false,
+      },
+      {
+        id: 'b5',
+        key: 'handlingInstructions',
+        label: 'Special Instructions',
+        type: 'list',
+        description: 'List of freight handling notes or hazmat flags',
+        required: false,
+      },
+    ],
+  },
+];
+
+export function loadDocuments(): ExtractedDocument[] {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(DOCS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
@@ -13,11 +105,41 @@ export function loadDossiers(): ResearchDossier[] {
   }
 }
 
-export function saveDossiers(dossiers: ResearchDossier[]): void {
+export function saveDocuments(docs: ExtractedDocument[]): void {
+  const trimmed = docs.slice(0, 25);
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(dossiers.slice(0, 30)));
+    window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(trimmed));
   } catch {
-    // Ignore quota errors cleanly
+    // If localStorage quota is tight due to large previews, strip heavy previewDataUrl on older items
+    try {
+      const compact = trimmed.map((d, idx) =>
+        idx >= 6 ? { ...d, previewDataUrl: '' } : d
+      );
+      window.localStorage.setItem(DOCS_STORAGE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+}
+
+export function loadSchemas(): CustomSchema[] {
+  try {
+    const raw = window.localStorage.getItem(SCHEMAS_STORAGE_KEY);
+    if (!raw) return DEFAULT_CUSTOM_SCHEMAS;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) && parsed.length > 0
+      ? parsed
+      : DEFAULT_CUSTOM_SCHEMAS;
+  } catch {
+    return DEFAULT_CUSTOM_SCHEMAS;
+  }
+}
+
+export function saveSchemas(schemas: CustomSchema[]): void {
+  try {
+    window.localStorage.setItem(SCHEMAS_STORAGE_KEY, JSON.stringify(schemas));
+  } catch {
+    // Ignore quota errors
   }
 }
 
@@ -32,45 +154,26 @@ export function formatShortDate(iso: string): string {
   }
 }
 
-export function formatTime(iso: string): string {
-  try {
-    return new Intl.DateTimeFormat('en-US', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-    }).format(new Date(iso));
-  } catch {
-    return '';
-  }
-}
-
-export function buildExportMarkdown(dossier: ResearchDossier): string {
-  const title = dossier.plan?.reportTitle || dossier.query;
-  const dateStr = new Date(dossier.createdAt).toLocaleDateString('en-US', {
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
+export async function fileToPayload(file: File): Promise<{
+  base64Data: string;
+  previewDataUrl: string;
+  mimeType: string;
+}> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Unable to read ${file.name}`));
+    reader.readAsDataURL(file);
   });
 
-  const sourcesBlock =
-    dossier.sources.length > 0
-      ? `\n\n## Verified Sources\n\n${dossier.sources
-          .map((s) => `${s.id}. [${s.title}](${s.url}) (${s.domain})`)
-          .join('\n')}`
-      : '';
+  const commaIdx = dataUrl.indexOf(',');
+  const base64Data = commaIdx !== -1 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const mimeType = file.type || 'image/jpeg';
 
-  return `# ${title}\n\n**Research Query:** ${dossier.query}  \n**Depth:** ${dossier.depth} · **Generated:** ${dateStr} · **Sources:** ${dossier.sources.length}\n\n---\n\n${dossier.reportMarkdown}${sourcesBlock}\n`;
-}
-
-export function downloadTextFile(filename: string, content: string): void {
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  // Compress oversized raster images for fast thumbnail persistence if needed
+  return {
+    base64Data,
+    previewDataUrl: dataUrl,
+    mimeType,
+  };
 }

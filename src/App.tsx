@@ -1,379 +1,599 @@
-import { useEffect, useRef, useState } from 'react';
-import {
-  ArchiveView,
-  MethodologyView,
-} from './components/ArchiveAndMethodology';
-import { ReportReader } from './components/ReportReader';
-import { ResearchLaunchpad } from './components/ResearchLaunchpad';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BatchQueueView } from './components/BatchQueueView';
+import { DocumentIntake } from './components/DocumentIntake';
+import { HistoryView } from './components/HistoryView';
+import { SchemaBuilderView } from './components/SchemaBuilderView';
 import { Sidebar } from './components/Sidebar';
 import { type AppSection, TopBar } from './components/TopBar';
+import { VerificationInspector } from './components/VerificationInspector';
+import { fetchSamplePayload, type SampleDocument } from './data/samples';
 import type {
-  AgentEventLog,
-  AgentRole,
-  AgentStatus,
-  AgentStatusMap,
-  CriticAssessment,
-  ResearchDepth,
-  ResearchDossier,
-  ResearchPlan,
-  SourceCitation,
-  TrackFinding,
-} from './types/research';
-import { loadDossiers, saveDossiers } from './utils/storage';
+  BatchQueueItem,
+  CustomSchema,
+  DocumentPreset,
+  ExtractedDocument,
+  ExtractedFinancials,
+  ExtractedHeader,
+  LineItem,
+} from './types/extractor';
+import {
+  computeReconciliation,
+  deriveDocumentStatus,
+} from './utils/reconciliation';
+import {
+  fileToPayload,
+  loadDocuments,
+  loadSchemas,
+  saveDocuments,
+  saveSchemas,
+} from './utils/storage';
 
-const INITIAL_STATUSES: AgentStatusMap = {
-  strategist: 'idle',
-  researcher: 'idle',
-  critic: 'idle',
-  editor: 'idle',
+const SUPPORTED_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+]);
+
+const EMPTY_HEADER: ExtractedHeader = {
+  documentType: 'Document',
+  vendorName: '',
+  vendorAddress: '',
+  vendorTaxId: '',
+  customerName: '',
+  documentNumber: '',
+  issueDate: '',
+  dueDate: '',
+  currency: 'USD',
+  paymentMethod: '',
 };
 
-const COMPLETED_STATUSES: AgentStatusMap = {
-  strategist: 'completed',
-  researcher: 'completed',
-  critic: 'completed',
-  editor: 'completed',
+const EMPTY_FINANCIALS: ExtractedFinancials = {
+  subtotal: null,
+  taxAmount: null,
+  taxRatePercent: null,
+  shippingAmount: null,
+  discountAmount: null,
+  tipAmount: null,
+  totalAmount: null,
 };
+
+function splitDataUrl(dataUrl: string): { mimeType: string; base64Data: string } {
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx === -1) {
+    return { mimeType: 'image/jpeg', base64Data: dataUrl };
+  }
+  const meta = dataUrl.slice(0, commaIdx);
+  const mimeMatch = meta.match(/data:([^;]+);/i);
+  return {
+    mimeType: mimeMatch ? mimeMatch[1] : 'image/jpeg',
+    base64Data: dataUrl.slice(commaIdx + 1),
+  };
+}
 
 export default function App() {
-  const [dossiers, setDossiers] = useState<ResearchDossier[]>(() => loadDossiers());
-  const [activeDossierId, setActiveDossierId] = useState<string | null>(null);
-  const [activeSection, setActiveSection] = useState<AppSection>('workspace');
+  const [documents, setDocuments] = useState<ExtractedDocument[]>(() =>
+    loadDocuments()
+  );
+  const [schemas, setSchemas] = useState<CustomSchema[]>(() => loadSchemas());
+  const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<AppSection>('extractor');
+  const [selectedPreset, setSelectedPreset] = useState<DocumentPreset>('auto');
+  const [selectedSchemaId, setSelectedSchemaId] = useState<string>(
+    () => loadSchemas()[0]?.id ?? ''
+  );
   const [isSidebarOpenMobile, setIsSidebarOpenMobile] = useState(false);
-  const [agentStatuses, setAgentStatuses] = useState<AgentStatusMap>(INITIAL_STATUSES);
+  const [intakeError, setIntakeError] = useState<string | null>(null);
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [isProcessingBatch, setIsProcessingBatch] = useState(false);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const batchStopRef = useRef(false);
+  const globalUploadInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    saveDossiers(dossiers);
-  }, [dossiers]);
+    saveDocuments(documents);
+  }, [documents]);
 
-  const activeDossier =
-    dossiers.find((d) => d.id === activeDossierId) ?? null;
+  useEffect(() => {
+    saveSchemas(schemas);
+  }, [schemas]);
 
-  const isRunning = dossiers.some((d) => d.status === 'running');
+  const activeDocument = useMemo(
+    () => documents.find((d) => d.id === activeDocumentId) ?? null,
+    [documents, activeDocumentId]
+  );
 
-  const updateDossier = (
-    dossierId: string,
-    updater: (prev: ResearchDossier) => ResearchDossier
-  ) => {
-    setDossiers((prev) =>
-      prev.map((d) => (d.id === dossierId ? updater(d) : d))
-    );
-  };
+  const activeSchema = useMemo(
+    () => schemas.find((s) => s.id === selectedSchemaId) ?? schemas[0] ?? null,
+    [schemas, selectedSchemaId]
+  );
 
-  const markRunningAgentsAsError = () => {
-    setAgentStatuses((prev) => ({
-      strategist: prev.strategist === 'running' ? 'error' : prev.strategist,
-      researcher: prev.researcher === 'running' ? 'error' : prev.researcher,
-      critic: prev.critic === 'running' ? 'error' : prev.critic,
-      editor: prev.editor === 'running' ? 'error' : prev.editor,
-    }));
-  };
+  const isExtractingSingle = useMemo(
+    () => documents.some((d) => d.status === 'processing'),
+    [documents]
+  );
 
-  const handleStopRun = () => {
-    abortControllerRef.current?.abort();
-    abortControllerRef.current = null;
-    markRunningAgentsAsError();
-    if (activeDossierId) {
-      updateDossier(activeDossierId, (d) =>
-        d.status === 'running'
-          ? {
-              ...d,
-              status: 'error',
-              errorMessage: 'Investigation stopped by user.',
-            }
-          : d
-      );
-    }
-  };
-
-  const handleStartResearch = async (payload: {
-    query: string;
-    focus: string;
-    depth: ResearchDepth;
-    seedUrls: string[];
-  }) => {
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    const dossierId = `dossier-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const newDossier: ResearchDossier = {
-      id: dossierId,
-      query: payload.query,
-      focus: payload.focus,
-      seedUrls: payload.seedUrls,
-      depth: payload.depth,
-      createdAt: new Date().toISOString(),
-      durationMs: 0,
-      plan: null,
-      findings: [],
-      critic: null,
-      sources: [],
-      reportMarkdown: '',
-      logs: [],
-      followUps: [],
-      status: 'running',
-    };
-
-    setDossiers((prev) => [newDossier, ...prev]);
-    setActiveDossierId(dossierId);
-    setActiveSection('workspace');
-    setAgentStatuses({ ...INITIAL_STATUSES, strategist: 'running' });
-
-    try {
-      const response = await fetch('/api/research/stream', {
+  const runExtractionRequest = useCallback(
+    async (params: {
+      docId: string;
+      fileName: string;
+      mimeType: string;
+      base64Data: string;
+      previewDataUrl: string;
+      preset: DocumentPreset;
+      customSchema?: CustomSchema | null;
+    }): Promise<ExtractedDocument> => {
+      const response = await fetch('/api/extract', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
+        body: JSON.stringify({
+          fileName: params.fileName,
+          mimeType: params.mimeType,
+          base64Data: params.base64Data,
+          preset: params.preset,
+          customSchema: params.preset === 'custom' ? params.customSchema : undefined,
+        }),
       });
 
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
         throw new Error(
-          errBody.error || `Server returned ${response.status}`
+          typeof data.error === 'string'
+            ? data.error
+            : `Extraction failed with status ${response.status}`
         );
       }
 
-      if (!response.body) {
-        throw new Error('Streaming response unavailable.');
-      }
+      const header: ExtractedHeader = data.header ?? EMPTY_HEADER;
+      const financials: ExtractedFinancials = data.financials ?? EMPTY_FINANCIALS;
+      const lineItems: LineItem[] = Array.isArray(data.lineItems)
+        ? data.lineItems
+        : [];
+      const anomalies: string[] = Array.isArray(data.anomalies)
+        ? data.anomalies
+        : [];
+      const reconciliation = computeReconciliation(financials, lineItems);
+      const status = deriveDocumentStatus(reconciliation, anomalies, false);
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
+      return {
+        id: params.docId,
+        fileName: params.fileName,
+        mimeType: params.mimeType,
+        previewDataUrl: params.previewDataUrl,
+        presetUsed: params.preset,
+        customSchemaId:
+          params.preset === 'custom' ? params.customSchema?.id : undefined,
+        customSchemaName:
+          params.preset === 'custom' ? params.customSchema?.name : undefined,
+        createdAt: new Date().toISOString(),
+        processingMs: typeof data.processingMs === 'number' ? data.processingMs : 0,
+        modelUsed: typeof data.modelUsed === 'string' ? data.modelUsed : '',
+        status,
+        header,
+        financials,
+        lineItems,
+        customFields:
+          data.customFields && typeof data.customFields === 'object'
+            ? data.customFields
+            : {},
+        anomalies,
+        rawSummary: typeof data.rawSummary === 'string' ? data.rawSummary : '',
+        reconciliation,
+      };
+    },
+    []
+  );
 
-      const processEventBlock = (block: string) => {
-        const lines = block.split(/\r?\n/);
-        let eventName = 'message';
-        const dataLines: string[] = [];
+  const extractSinglePayload = useCallback(
+    async (payload: {
+      fileName: string;
+      mimeType: string;
+      base64Data: string;
+      previewDataUrl: string;
+      presetOverride?: DocumentPreset;
+      existingDocId?: string;
+    }) => {
+      setIntakeError(null);
+      const preset = payload.presetOverride ?? selectedPreset;
+      const schemaToUse = preset === 'custom' ? activeSchema : null;
+      const docId =
+        payload.existingDocId ??
+        `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-        for (const line of lines) {
-          if (!line || line.startsWith(':')) continue;
-          if (line.startsWith('event:')) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trim());
-          }
-        }
-
-        if (dataLines.length === 0) return;
-        const dataStr = dataLines.join('\n');
-        let parsed: Record<string, unknown>;
-        try {
-          parsed = JSON.parse(dataStr);
-        } catch {
-          return;
-        }
-
-        if (eventName === 'agent_status') {
-          const agent = parsed.agent as AgentRole;
-          const status = parsed.status as AgentStatus;
-          setAgentStatuses((prev) => ({ ...prev, [agent]: status }));
-        } else if (eventName === 'log') {
-          const entry = parsed as unknown as AgentEventLog;
-          updateDossier(dossierId, (d) => ({
-            ...d,
-            logs: [...d.logs, entry],
-          }));
-        } else if (eventName === 'plan') {
-          const plan = parsed as unknown as ResearchPlan;
-          updateDossier(dossierId, (d) => ({ ...d, plan }));
-        } else if (eventName === 'finding') {
-          const finding = parsed.finding as TrackFinding;
-          const allSources = parsed.allSources as SourceCitation[];
-          updateDossier(dossierId, (d) => ({
-            ...d,
-            findings: [...d.findings, finding],
-            sources: allSources,
-          }));
-        } else if (eventName === 'critic') {
-          const critic = parsed.critic as CriticAssessment;
-          const allSources = parsed.allSources as SourceCitation[];
-          updateDossier(dossierId, (d) => ({
-            ...d,
-            critic,
-            sources: allSources,
-          }));
-        } else if (eventName === 'report_chunk') {
-          const delta = typeof parsed.delta === 'string' ? parsed.delta : '';
-          if (delta) {
-            updateDossier(dossierId, (d) => ({
-              ...d,
-              reportMarkdown: d.reportMarkdown + delta,
-            }));
-          }
-        } else if (eventName === 'done') {
-          const durationMs = typeof parsed.durationMs === 'number' ? parsed.durationMs : 0;
-          const sources = Array.isArray(parsed.sources)
-            ? (parsed.sources as SourceCitation[])
-            : [];
-          setAgentStatuses(COMPLETED_STATUSES);
-          updateDossier(dossierId, (d) => ({
-            ...d,
-            durationMs,
-            sources: sources.length > 0 ? sources : d.sources,
-            status: 'completed',
-          }));
-        } else if (eventName === 'pipeline_error') {
-          const errorMsg =
-            typeof parsed.error === 'string'
-              ? parsed.error
-              : 'An error occurred during the research pipeline.';
-          markRunningAgentsAsError();
-          updateDossier(dossierId, (d) => ({
-            ...d,
-            status: 'error',
-            errorMessage: errorMsg,
-          }));
-        }
+      const placeholder: ExtractedDocument = {
+        id: docId,
+        fileName: payload.fileName,
+        mimeType: payload.mimeType,
+        previewDataUrl: payload.previewDataUrl,
+        presetUsed: preset,
+        customSchemaId: schemaToUse?.id,
+        customSchemaName: schemaToUse?.name,
+        createdAt: new Date().toISOString(),
+        processingMs: 0,
+        modelUsed: '',
+        status: 'processing',
+        header: { ...EMPTY_HEADER },
+        financials: { ...EMPTY_FINANCIALS },
+        lineItems: [],
+        customFields: {},
+        anomalies: [],
+        rawSummary: '',
+        reconciliation: computeReconciliation(EMPTY_FINANCIALS, []),
       };
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split(/\r?\n\r?\n/);
-        buffer = parts.pop() ?? '';
-        for (const part of parts) {
-          if (part.trim()) {
-            processEventBlock(part);
-          }
-        }
-      }
+      setDocuments((prev) => {
+        const exists = prev.some((d) => d.id === docId);
+        return exists
+          ? prev.map((d) => (d.id === docId ? placeholder : d))
+          : [placeholder, ...prev];
+      });
+      setActiveDocumentId(docId);
+      setActiveSection('extractor');
 
-      if (buffer.trim()) {
-        processEventBlock(buffer);
+      try {
+        const completed = await runExtractionRequest({
+          docId,
+          fileName: payload.fileName,
+          mimeType: payload.mimeType,
+          base64Data: payload.base64Data,
+          previewDataUrl: payload.previewDataUrl,
+          preset,
+          customSchema: schemaToUse,
+        });
+        setDocuments((prev) =>
+          prev.map((d) => (d.id === docId ? completed : d))
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Document extraction failed.';
+        setDocuments((prev) =>
+          prev.map((d) =>
+            d.id === docId
+              ? { ...d, status: 'error', errorMessage: msg }
+              : d
+          )
+        );
       }
-    } catch (error) {
-      if ((error as Error).name === 'AbortError') {
+    },
+    [activeSchema, runExtractionRequest, selectedPreset]
+  );
+
+  const handleAddFilesToBatch = useCallback(async (files: File[]) => {
+    setIntakeError(null);
+    const validFiles = files.filter((f) =>
+      SUPPORTED_MIME_TYPES.has((f.type || '').toLowerCase())
+    );
+    if (validFiles.length === 0) {
+      setIntakeError(
+        'Unsupported file format. Please select PNG, JPG, WEBP, GIF, or PDF files.'
+      );
+      return;
+    }
+
+    const items: BatchQueueItem[] = [];
+    for (const file of validFiles) {
+      try {
+        const payload = await fileToPayload(file);
+        items.push({
+          id: `bq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          mimeType: payload.mimeType,
+          base64Data: payload.base64Data,
+          previewDataUrl: payload.previewDataUrl,
+          sizeBytes: file.size,
+          status: 'queued',
+        });
+      } catch {
+        // Skip unreadable files
+      }
+    }
+
+    if (items.length > 0) {
+      setBatchQueue((prev) => [...prev, ...items]);
+    }
+  }, []);
+
+  const handleFilesSelected = useCallback(
+    async (files: File[]) => {
+      setIntakeError(null);
+      if (files.length === 0) return;
+
+      const validFiles = files.filter((f) =>
+        SUPPORTED_MIME_TYPES.has((f.type || '').toLowerCase())
+      );
+
+      if (validFiles.length === 0) {
+        setIntakeError(
+          'Unsupported file format. Please upload PNG, JPG, WEBP, GIF, or PDF documents.'
+        );
         return;
       }
-      const msg = error instanceof Error ? error.message : 'Failed to execute research stream.';
-      markRunningAgentsAsError();
-      updateDossier(dossierId, (d) => ({
-        ...d,
-        status: 'error',
-        errorMessage: msg,
-      }));
-    } finally {
-      if (abortControllerRef.current === controller) {
-        abortControllerRef.current = null;
+
+      if (validFiles.length > 1) {
+        await handleAddFilesToBatch(validFiles);
+        setActiveSection('batch');
+        return;
+      }
+
+      const file = validFiles[0];
+      if (file.size > 15 * 1024 * 1024) {
+        setIntakeError('File exceeds the 15 MB limit. Please upload a smaller file.');
+        return;
+      }
+
+      try {
+        const payload = await fileToPayload(file);
+        await extractSinglePayload({
+          fileName: file.name,
+          mimeType: payload.mimeType,
+          base64Data: payload.base64Data,
+          previewDataUrl: payload.previewDataUrl,
+        });
+      } catch (err) {
+        setIntakeError(
+          err instanceof Error ? err.message : 'Unable to read selected file.'
+        );
+      }
+    },
+    [extractSinglePayload, handleAddFilesToBatch]
+  );
+
+  const handleSampleSelected = useCallback(
+    async (sample: SampleDocument) => {
+      setIntakeError(null);
+      try {
+        const payload = await fetchSamplePayload(sample);
+        setSelectedPreset(sample.preset);
+        await extractSinglePayload({
+          fileName: payload.fileName,
+          mimeType: payload.mimeType,
+          base64Data: payload.base64Data,
+          previewDataUrl: payload.previewDataUrl,
+          presetOverride: sample.preset,
+        });
+      } catch (err) {
+        setIntakeError(
+          err instanceof Error ? err.message : 'Failed to load sample document.'
+        );
+      }
+    },
+    [extractSinglePayload]
+  );
+
+  const handleUpdateDocument = useCallback(
+    (docId: string, updater: (prev: ExtractedDocument) => ExtractedDocument) => {
+      setDocuments((prev) =>
+        prev.map((doc) => {
+          if (doc.id !== docId) return doc;
+          const updated = updater(doc);
+          const reconciliation = computeReconciliation(
+            updated.financials,
+            updated.lineItems
+          );
+          const status = deriveDocumentStatus(
+            reconciliation,
+            updated.anomalies,
+            updated.status === 'error'
+          );
+          return {
+            ...updated,
+            reconciliation,
+            status,
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleReExtract = useCallback(
+    async (doc: ExtractedDocument) => {
+      if (!doc.previewDataUrl) return;
+      const { mimeType, base64Data } = splitDataUrl(doc.previewDataUrl);
+      await extractSinglePayload({
+        fileName: doc.fileName,
+        mimeType: doc.mimeType || mimeType,
+        base64Data,
+        previewDataUrl: doc.previewDataUrl,
+        presetOverride: doc.presetUsed,
+        existingDocId: doc.id,
+      });
+    },
+    [extractSinglePayload]
+  );
+
+  const handleDeleteDocument = useCallback(
+    (id: string) => {
+      setDocuments((prev) => prev.filter((d) => d.id !== id));
+      if (activeDocumentId === id) {
+        setActiveDocumentId(null);
+      }
+    },
+    [activeDocumentId]
+  );
+
+  const handleStartBatch = useCallback(async () => {
+    const queuedItems = batchQueue.filter((item) => item.status === 'queued');
+    if (queuedItems.length === 0 || isProcessingBatch) return;
+
+    batchStopRef.current = false;
+    setIsProcessingBatch(true);
+    const schemaToUse = selectedPreset === 'custom' ? activeSchema : null;
+
+    for (let i = 0; i < queuedItems.length; i++) {
+      if (batchStopRef.current) break;
+      const item = queuedItems[i];
+      const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+      setBatchQueue((prev) =>
+        prev.map((q) =>
+          q.id === item.id ? { ...q, status: 'extracting' } : q
+        )
+      );
+
+      try {
+        const completed = await runExtractionRequest({
+          docId,
+          fileName: item.fileName,
+          mimeType: item.mimeType,
+          base64Data: item.base64Data,
+          previewDataUrl: item.previewDataUrl,
+          preset: selectedPreset,
+          customSchema: schemaToUse,
+        });
+
+        setDocuments((prev) => [completed, ...prev]);
+        setBatchQueue((prev) =>
+          prev.map((q) =>
+            q.id === item.id
+              ? { ...q, status: 'completed', documentId: docId }
+              : q
+          )
+        );
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Batch extraction failed.';
+        setBatchQueue((prev) =>
+          prev.map((q) =>
+            q.id === item.id ? { ...q, status: 'error', errorMessage: msg } : q
+          )
+        );
+      }
+
+      if (i < queuedItems.length - 1 && !batchStopRef.current) {
+        await new Promise((r) => setTimeout(r, 1200));
       }
     }
+
+    setIsProcessingBatch(false);
+  }, [activeSchema, batchQueue, isProcessingBatch, runExtractionRequest, selectedPreset]);
+
+  const handleStopBatch = () => {
+    batchStopRef.current = true;
+    setIsProcessingBatch(false);
   };
 
-  const handleAskFollowUp = async (dossierId: string, question: string) => {
-    const target = dossiers.find((d) => d.id === dossierId);
-    if (!target) return;
-
-    const response = await fetch('/api/research/followup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        question,
-        reportTitle: target.plan?.reportTitle || target.query,
-        reportMarkdown: target.reportMarkdown,
-        sources: target.sources,
-      }),
-    });
-
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data.error || 'Follow-up query failed.');
-    }
-
-    updateDossier(dossierId, (d) => ({
-      ...d,
-      followUps: [
-        ...(d.followUps || []),
-        {
-          id: `fu-${Date.now()}`,
-          question,
-          answer: data.answer || '',
-          sources: Array.isArray(data.sources) ? data.sources : [],
-          createdAt: new Date().toISOString(),
-        },
-      ],
-    }));
-  };
-
-  const handleSelectDossier = (id: string) => {
-    const found = dossiers.find((d) => d.id === id);
-    if (!found) return;
-    setActiveDossierId(id);
-    setActiveSection('workspace');
-    if (found.status === 'completed') {
-      setAgentStatuses(COMPLETED_STATUSES);
-    } else if (found.status === 'error') {
-      setAgentStatuses({
-        strategist: found.plan ? 'completed' : 'error',
-        researcher: found.findings.length > 0 ? 'completed' : 'idle',
-        critic: found.critic ? 'completed' : 'idle',
-        editor: found.reportMarkdown ? 'completed' : 'error',
-      });
-    }
-  };
-
-  const handleDeleteDossier = (id: string) => {
-    setDossiers((prev) => prev.filter((d) => d.id !== id));
-    if (activeDossierId === id) {
-      setActiveDossierId(null);
-    }
-  };
-
-  const handleNewResearch = () => {
-    if (isRunning) return;
-    setActiveDossierId(null);
-    setActiveSection('workspace');
-    setAgentStatuses(INITIAL_STATUSES);
-  };
+  const batchActiveCount = batchQueue.filter(
+    (q) => q.status === 'queued' || q.status === 'extracting'
+  ).length;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-slate-900">
+      <input
+        ref={globalUploadInputRef}
+        type="file"
+        multiple
+        accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
+        className="hidden"
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []);
+          if (files.length > 0) {
+            void handleFilesSelected(files);
+          }
+          e.target.value = '';
+        }}
+      />
+
       <TopBar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
-        onNewResearch={handleNewResearch}
+        onTriggerUpload={() => globalUploadInputRef.current?.click()}
         onToggleSidebar={() => setIsSidebarOpenMobile((o) => !o)}
-        isRunning={isRunning}
+        batchActiveCount={batchActiveCount}
       />
 
       <div className="flex-1 flex min-h-0">
         <Sidebar
-          dossiers={dossiers}
-          activeDossierId={activeDossierId}
-          onSelectDossier={handleSelectDossier}
-          onDeleteDossier={handleDeleteDossier}
+          documents={documents}
+          activeDocumentId={activeDocumentId}
+          onSelectDocument={(id) => {
+            setActiveDocumentId(id);
+            setActiveSection('extractor');
+          }}
+          onDeleteDocument={handleDeleteDocument}
+          onNewIntake={() => {
+            setActiveDocumentId(null);
+            setActiveSection('extractor');
+          }}
           isOpenMobile={isSidebarOpenMobile}
           onCloseMobile={() => setIsSidebarOpenMobile(false)}
         />
 
         <main className="flex-1 min-w-0 overflow-y-auto">
-          {activeSection === 'archive' ? (
-            <ArchiveView
-              dossiers={dossiers}
-              onOpenDossier={handleSelectDossier}
-              onDeleteDossier={handleDeleteDossier}
-              onNewResearch={handleNewResearch}
+          {activeSection === 'batch' ? (
+            <BatchQueueView
+              queue={batchQueue}
+              documents={documents}
+              isProcessingBatch={isProcessingBatch}
+              selectedPreset={selectedPreset}
+              onSelectPreset={setSelectedPreset}
+              schemas={schemas}
+              selectedSchemaId={selectedSchemaId}
+              onSelectSchemaId={setSelectedSchemaId}
+              onAddFiles={(files) => void handleAddFilesToBatch(files)}
+              onRemoveItem={(id) =>
+                setBatchQueue((prev) => prev.filter((q) => q.id !== id))
+              }
+              onClearCompleted={() =>
+                setBatchQueue((prev) =>
+                  prev.filter(
+                    (q) => q.status === 'queued' || q.status === 'extracting'
+                  )
+                )
+              }
+              onStartBatch={() => void handleStartBatch()}
+              onStopBatch={handleStopBatch}
+              onInspectDocument={(docId) => {
+                setActiveDocumentId(docId);
+                setActiveSection('extractor');
+              }}
             />
-          ) : activeSection === 'methodology' ? (
-            <MethodologyView
-              onBackToWorkspace={() => setActiveSection('workspace')}
+          ) : activeSection === 'schemas' ? (
+            <SchemaBuilderView
+              schemas={schemas}
+              onSaveSchemas={setSchemas}
+              onUseSchemaInExtractor={(schemaId) => {
+                setSelectedSchemaId(schemaId);
+                setSelectedPreset('custom');
+                setActiveDocumentId(null);
+                setActiveSection('extractor');
+              }}
             />
-          ) : activeDossier ? (
-            <ReportReader
-              dossier={activeDossier}
-              agentStatuses={agentStatuses}
-              onStopRun={handleStopRun}
-              onAskFollowUp={handleAskFollowUp}
+          ) : activeSection === 'history' ? (
+            <HistoryView
+              documents={documents}
+              onInspectDocument={(id) => {
+                setActiveDocumentId(id);
+                setActiveSection('extractor');
+              }}
+              onDeleteDocument={handleDeleteDocument}
+              onGoToIntake={() => {
+                setActiveDocumentId(null);
+                setActiveSection('extractor');
+              }}
+            />
+          ) : activeDocument ? (
+            <VerificationInspector
+              document={activeDocument}
+              schemas={schemas}
+              onUpdateDocument={handleUpdateDocument}
+              onReExtract={(doc) => void handleReExtract(doc)}
+              onBackToIntake={() => setActiveDocumentId(null)}
             />
           ) : (
-            <ResearchLaunchpad
-              onStartResearch={handleStartResearch}
-              isRunning={isRunning}
+            <DocumentIntake
+              selectedPreset={selectedPreset}
+              onSelectPreset={setSelectedPreset}
+              schemas={schemas}
+              selectedSchemaId={selectedSchemaId}
+              onSelectSchemaId={setSelectedSchemaId}
+              onFilesSelected={(files) => void handleFilesSelected(files)}
+              onSampleSelected={(sample) => void handleSampleSelected(sample)}
+              onOpenSchemaBuilder={() => setActiveSection('schemas')}
+              errorMessage={intakeError}
+              isExtracting={isExtractingSingle}
             />
           )}
         </main>
